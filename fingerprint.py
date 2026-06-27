@@ -25,23 +25,68 @@ Pipeline
 import os
 import glob
 import hashlib
+import subprocess
+import tempfile
 from collections import defaultdict
 
 import numpy as np
+import soundfile as sf
 import librosa
-from scipy.ndimage import maximum_filter, generate_binary_structure, binary_erosion
+from scipy.ndimage import maximum_filter
 
 
 # ----------------------------------------------------------------------
 # 1. Audio loading
 # ----------------------------------------------------------------------
 TARGET_SR = 11025          # Hz -- common, deliberately-reduced rate for all audio
+MAX_DURATION = 90          # seconds -- hard cap to prevent OOM on Streamlit Cloud
 
 
 def load_audio(path, sr=TARGET_SR, offset=0.0, duration=None):
-    """Load an audio file (any format librosa/ffmpeg can read), mono, resampled to sr."""
-    y, _ = librosa.load(path, sr=sr, mono=True, offset=offset, duration=duration)
-    return y
+    """
+    Robustly load any audio file (WAV, MP3, FLAC, M4A, OGG …) as a mono
+    float32 array resampled to `sr` Hz.
+
+    Strategy: use ffmpeg to transcode the input to a temporary raw WAV
+    at the target sample rate, then read it with soundfile (pure-Python,
+    no GStreamer / audioread needed).  This avoids librosa's unreliable
+    MP3 backend on Streamlit Community Cloud where audioread/GStreamer is
+    absent, while still benefiting from whatever format ffmpeg supports.
+
+    Falls back to librosa.load() if ffmpeg is not on PATH.
+    """
+    cap = duration if duration is not None else MAX_DURATION
+    wav_tmp = tempfile.mktemp(suffix=".wav")
+    try:
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", path,
+        ]
+        if offset:
+            cmd += ["-ss", str(offset)]
+        if cap:
+            cmd += ["-t", str(cap)]
+        cmd += [
+            "-ar", str(sr),
+            "-ac", "1",          # mono
+            "-f", "wav",
+            wav_tmp,
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if result.returncode != 0:
+            raise RuntimeError(f"ffmpeg: {result.stderr.strip()}")
+        y, _ = sf.read(wav_tmp, dtype="float32", always_2d=False)
+        return y
+    except FileNotFoundError:
+        # ffmpeg not on PATH – fall back to librosa (works on localhost)
+        y, _ = librosa.load(
+            path, sr=sr, mono=True, offset=offset,
+            duration=cap if cap else None,
+        )
+        return y
+    finally:
+        if os.path.exists(wav_tmp):
+            os.unlink(wav_tmp)
 
 
 # ----------------------------------------------------------------------
@@ -49,11 +94,13 @@ def load_audio(path, sr=TARGET_SR, offset=0.0, duration=None):
 # ----------------------------------------------------------------------
 def spectrogram_db(y, sr=TARGET_SR, n_fft=2048, hop_length=512):
     """Return (freqs, times, S_db) -- the STFT magnitude spectrogram in dB."""
-    S = librosa.stft(y, n_fft=n_fft, hop_length=hop_length, window='hann')
+    S = librosa.stft(y, n_fft=n_fft, hop_length=hop_length, window="hann")
     S_mag = np.abs(S)
     S_db = librosa.amplitude_to_db(S_mag, ref=np.max)
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
-    times = librosa.frames_to_time(np.arange(S_db.shape[1]), sr=sr, hop_length=hop_length)
+    times = librosa.frames_to_time(
+        np.arange(S_db.shape[1]), sr=sr, hop_length=hop_length
+    )
     return freqs, times, S_db
 
 
@@ -76,28 +123,25 @@ def find_peaks(S_db, amp_min_db=-45, neighborhood_freq=10, neighborhood_time=10)
     peak_mask = local_max & above_floor
 
     freq_idx, time_idx = np.nonzero(peak_mask)
-    peaks = list(zip(freq_idx, time_idx))
+    peaks = list(zip(freq_idx.tolist(), time_idx.tolist()))
     return peaks
 
 
 def peaks_to_constellation(peaks, freqs, times):
     """Convert (freq_bin, time_frame) index pairs to (freq_Hz, time_s)."""
-    return [(freqs[f], times[t]) for f, t in peaks]
+    return [(float(freqs[f]), float(times[t])) for f, t in peaks]
 
 
 # ----------------------------------------------------------------------
 # 4. Combinatorial hashing of peak pairs
 # ----------------------------------------------------------------------
-# "Target zone" parameters: for an anchor peak at time t1, pair it with peaks
-# that occur shortly afterwards (causal -> consistent ordering) within a
-# bounded time gap and bounded fan-out (limits hash explosion / false hits).
 FAN_OUT = 5            # max peaks paired with each anchor
-MIN_DT = 0.0           # s
-MAX_DT = 2.0           # s
+MIN_DT  = 0.0          # s
+MAX_DT  = 2.0          # s
 
 
 def _hash_pair(f1, f2, dt, t_bin=0.01):
-    """Quantize and hash a (f1, f2, dt) peak-pair into a compact integer hash."""
+    """Quantize and hash a (f1, f2, dt) peak-pair into a compact hex hash."""
     f1q = int(round(f1))
     f2q = int(round(f2))
     dtq = int(round(dt / t_bin))
@@ -148,21 +192,24 @@ def generate_single_peak_hashes(constellation, f_bin=1.0):
 # ----------------------------------------------------------------------
 def fingerprint_audio(y, sr=TARGET_SR, n_fft=2048, hop_length=512,
                        amp_min_db=-45, neighborhood_freq=10, neighborhood_time=10,
-                       mode='pairs'):
+                       mode="pairs"):
     """Run the full pipeline on a loaded waveform `y`. mode: 'pairs' or 'single'."""
     freqs, times, S_db = spectrogram_db(y, sr=sr, n_fft=n_fft, hop_length=hop_length)
-    peaks = find_peaks(S_db, amp_min_db=amp_min_db,
-                        neighborhood_freq=neighborhood_freq, neighborhood_time=neighborhood_time)
+    peaks = find_peaks(
+        S_db, amp_min_db=amp_min_db,
+        neighborhood_freq=neighborhood_freq,
+        neighborhood_time=neighborhood_time,
+    )
     constellation = peaks_to_constellation(peaks, freqs, times)
-    if mode == 'pairs':
+    if mode == "pairs":
         hashes = generate_hashes(constellation)
-    elif mode == 'single':
+    elif mode == "single":
         hashes = generate_single_peak_hashes(constellation)
     else:
         raise ValueError("mode must be 'pairs' or 'single'")
     return {
-        'freqs': freqs, 'times': times, 'S_db': S_db,
-        'constellation': constellation, 'hashes': hashes,
+        "freqs": freqs, "times": times, "S_db": S_db,
+        "constellation": constellation, "hashes": hashes,
     }
 
 
@@ -174,7 +221,7 @@ def fingerprint_file(path, sr=TARGET_SR, **kwargs):
 # ----------------------------------------------------------------------
 # 6. Database build + matching
 # ----------------------------------------------------------------------
-AUDIO_EXTENSIONS = ('*.mp3', '*.wav', '*.flac', '*.m4a', '*.ogg')
+AUDIO_EXTENSIONS = ("*.mp3", "*.wav", "*.flac", "*.m4a", "*.ogg")
 
 
 def list_audio_files(folder):
@@ -189,7 +236,7 @@ def song_id_from_path(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
-def build_database(folder, mode='pairs', verbose=True, **fp_kwargs):
+def build_database(folder, mode="pairs", verbose=True, **fp_kwargs):
     """
     Index every audio file in `folder`.
     Returns: db (dict: hash -> list[(song_id, t1)]), song_list (list of song_ids)
@@ -203,18 +250,23 @@ def build_database(folder, mode='pairs', verbose=True, **fp_kwargs):
     for path in files:
         sid = song_id_from_path(path)
         song_list.append(sid)
-        fp = fingerprint_file(path, mode=mode, **fp_kwargs)
-        for h, t1 in fp['hashes']:
+        fp_result = fingerprint_file(path, mode=mode, **fp_kwargs)
+        for h, t1 in fp_result["hashes"]:
             db[h].append((sid, t1))
         if verbose:
-            print(f"  + {sid:40s} {len(fp['hashes']):6d} hashes, "
-                  f"{len(fp['constellation']):5d} peaks")
+            print(
+                f"  + {sid:40s} {len(fp_result['hashes']):6d} hashes, "
+                f"{len(fp_result['constellation']):5d} peaks"
+            )
 
     if verbose:
         print(f"Database built: {len(db)} unique hashes across {len(song_list)} songs.")
     return dict(db), song_list
 
 
+# ----------------------------------------------------------------------
+# 7. Matching
+# ----------------------------------------------------------------------
 def match_query(db, query_hashes):
     """
     For each (hash, t1_query) in query_hashes, look up matching DB entries and
@@ -245,22 +297,26 @@ def best_match(offset_histograms):
     if not offset_histograms:
         return None, 0, {}
 
-    scoreboard = {sid: max(hist.values()) for sid, hist in offset_histograms.items()}
+    scoreboard = {
+        sid: max(hist.values())
+        for sid, hist in offset_histograms.items()
+    }
     ranked = dict(sorted(scoreboard.items(), key=lambda kv: kv[1], reverse=True))
     best_sid = next(iter(ranked))
     best_score = ranked[best_sid]
     return best_sid, best_score, ranked
 
 
-def identify(db, query_path_or_audio, sr=TARGET_SR, mode='pairs', is_path=True, **fp_kwargs):
+def identify(db, query_path_or_audio, sr=TARGET_SR, mode="pairs",
+             is_path=True, **fp_kwargs):
     """Convenience wrapper: fingerprint a query (file path or waveform) and match it."""
     if is_path:
-        fp = fingerprint_file(query_path_or_audio, sr=sr, mode=mode, **fp_kwargs)
+        fp_result = fingerprint_file(query_path_or_audio, sr=sr, mode=mode, **fp_kwargs)
     else:
-        fp = fingerprint_audio(query_path_or_audio, sr=sr, mode=mode, **fp_kwargs)
-    hists = match_query(db, fp['hashes'])
+        fp_result = fingerprint_audio(query_path_or_audio, sr=sr, mode=mode, **fp_kwargs)
+    hists = match_query(db, fp_result["hashes"])
     sid, score, scoreboard = best_match(hists)
     return {
-        'song_id': sid, 'score': score, 'scoreboard': scoreboard,
-        'offset_histograms': hists, 'fingerprint': fp,
+        "song_id": sid, "score": score, "scoreboard": scoreboard,
+        "offset_histograms": hists, "fingerprint": fp_result,
     }
