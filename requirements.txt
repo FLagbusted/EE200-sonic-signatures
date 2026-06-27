@@ -1,0 +1,7 @@
+streamlit>=1.50
+numpy
+scipy
+librosa
+matplotlib
+soundfile
+pandas

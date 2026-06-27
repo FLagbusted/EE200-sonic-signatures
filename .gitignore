@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# App-generated output (not source)
+results.csv
+
+# Streamlit local secrets (if you ever add any)
+.streamlit/secrets.toml
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Local backup of the uncompressed song database, if you keep one
+# (rename this line to match whatever you actually called your backup folder)
+EE200 Project Song Database (original, not committed)/
