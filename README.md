@@ -4,7 +4,7 @@ A small Shazam-style song identifier built for the **EE200: Signals, Systems and
 Networks** course project at IIT Kanpur. Upload a few seconds of a song, and it
 tells you what it is — without ever comparing raw audio waveforms.
 
-**Live app:** `<paste your Streamlit Cloud URL here once deployed>`
+**Live app:** `https://ee200-sonic-signatures-7sj9gv7rhzkcel4cec7pmu.streamlit.app`
 
 ---
 
